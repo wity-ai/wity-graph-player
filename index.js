@@ -116,6 +116,7 @@ export class GraphPlayer extends EventBus {
                 this.#timer = setTimeout(() => {
                     this.#cursor = 0;
                     this.#playing = true;
+                    this.emit('reset');
                     this.#tick();
                 }, this.#options.loopDelay);
             }
