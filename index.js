@@ -1,0 +1,174 @@
+/**
+ * @wity/graph-player
+ *
+ * Temporal simulation engine — replays a graph snapshot progressively,
+ * emitting events as nodes/edges appear and as occurant lifecycle
+ * timestamps are crossed.
+ *
+ * Works with any presentation layer. The player owns only scheduling
+ * and event emission — no DOM, no rendering.
+ *
+ * Temporal fields (all optional, epoch ms):
+ *   node.createdAt   — when the node appears          (continuant + occurant)
+ *   node.startedAt   — when execution began            (occurant only)
+ *   node.completedAt — when execution succeeded        (occurant only)
+ *   node.erroredAt   — when execution failed           (occurant only)
+ *   node.cancelledAt — when execution was cancelled    (occurant only)
+ *   edge.createdAt   — when the edge appears; defaults to
+ *                      max(src.createdAt, target.createdAt)
+ *
+ * Events emitted:
+ *   'node:appear'  { node }                — node should be added to the canvas
+ *   'node:update'  { uid, status }         — occurant status transition
+ *   'edge:appear'  { edge }                — edge should be drawn
+ *   'reset'                                — player was reset to start
+ *   'complete'                             — all events have fired
+ *
+ * Playback modes:
+ *   'sequential'  — ignores timestamps; fires each event after a fixed `interval` ms
+ *   'speed'       — real timestamp gaps divided by `speed` multiplier
+ *   'realtime'    — exact real timestamp gaps
+ *   'maxGap'      — real timestamp gaps, but any gap > `maxGap` ms is clamped
+ *
+ * Usage:
+ *   const player = new GraphPlayer(snapshot, { mode: 'sequential', interval: 600, loop: true });
+ *   player.on('node:appear', ({ node }) => canvas.addNode(node));
+ *   player.on('edge:appear', ({ edge }) => canvas.addEdge(edge));
+ *   player.on('node:update', ({ uid, status }) => canvas.setNodeStatus(uid, status));
+ *   player.on('complete', () => console.log('done'));
+ *   player.play();
+ */
+
+import { EventBus } from '@wity/graph-headless';
+
+export const NODE_STATUS = {
+    CREATED:   'created',
+    RUNNING:   'running',
+    COMPLETED: 'completed',
+    ERRORED:   'errored',
+    CANCELLED: 'cancelled',
+};
+
+export class GraphPlayer extends EventBus {
+    #events    = [];   // sorted array of { t, type, payload }
+    #cursor    = 0;
+    #timer     = null;
+    #playing   = false;
+    #options   = {};
+
+    /**
+     * @param {object}   snapshot
+     * @param {object[]} snapshot.nodes
+     * @param {object[]} snapshot.edges
+     * @param {object}   [options]
+     * @param {'sequential'|'speed'|'realtime'|'maxGap'} [options.mode='sequential']
+     * @param {number}   [options.speed=1]       speed multiplier (mode:'speed')
+     * @param {number}   [options.maxGap=3000]   max gap in ms    (mode:'maxGap')
+     * @param {number}   [options.interval=800]  fixed delay ms   (mode:'sequential')
+     * @param {boolean}  [options.loop=false]
+     * @param {number}   [options.loopDelay=2000]
+     */
+    constructor(snapshot, options = {}) {
+        super();
+        this.#options = {
+            mode:      'sequential',
+            speed:     1,
+            maxGap:    3000,
+            interval:  800,
+            loop:      false,
+            loopDelay: 2000,
+            ...options,
+        };
+        this.#events = this.#buildTimeline(snapshot);
+    }
+
+    play() {
+        if (this.#playing) return;
+        this.#playing = true;
+        this.#tick();
+    }
+
+    pause() {
+        this.#playing = false;
+        clearTimeout(this.#timer);
+        this.#timer = null;
+    }
+
+    reset() {
+        this.pause();
+        this.#cursor = 0;
+        this.emit('reset');
+    }
+
+    get isPlaying()    { return this.#playing; }
+    get eventCount()   { return this.#events.length; }
+    get progress()     { return this.#events.length ? this.#cursor / this.#events.length : 0; }
+
+    // ─── Private ──────────────────────────────────────────────────────────────
+
+    #tick() {
+        if (!this.#playing) return;
+
+        if (this.#cursor >= this.#events.length) {
+            this.#playing = false;
+            this.emit('complete');
+            if (this.#options.loop) {
+                this.#timer = setTimeout(() => {
+                    this.#cursor = 0;
+                    this.#playing = true;
+                    this.#tick();
+                }, this.#options.loopDelay);
+            }
+            return;
+        }
+
+        const current = this.#events[this.#cursor];
+        this.emit(current.type, current.payload);
+        this.#cursor++;
+
+        const next = this.#events[this.#cursor];
+        const delay = next ? this.#computeDelay(current.t, next.t) : 0;
+        this.#timer = setTimeout(() => this.#tick(), delay);
+    }
+
+    #computeDelay(currentT, nextT) {
+        const { mode, speed, maxGap, interval } = this.#options;
+        if (mode === 'sequential') return interval;
+
+        const rawGap = Math.max(0, nextT - currentT);
+        if (mode === 'realtime') return rawGap;
+        if (mode === 'speed')    return rawGap / speed;
+        if (mode === 'maxGap')   return Math.min(rawGap, maxGap);
+
+        return interval;
+    }
+
+    #buildTimeline(snapshot) {
+        const nodes    = snapshot.nodes || [];
+        const edges    = snapshot.edges || [];
+        const nodeMap  = new Map(nodes.map(n => [n.uid, n]));
+        const events   = [];
+
+        for (const node of nodes) {
+            const t = node.createdAt ?? 0;
+            events.push({ t, type: 'node:appear', payload: { node } });
+
+            // Occurant lifecycle — only schedule if the field is present
+            if (node.startedAt   != null) events.push({ t: node.startedAt,   type: 'node:update', payload: { uid: node.uid, status: NODE_STATUS.RUNNING } });
+            if (node.completedAt != null) events.push({ t: node.completedAt, type: 'node:update', payload: { uid: node.uid, status: NODE_STATUS.COMPLETED } });
+            if (node.erroredAt   != null) events.push({ t: node.erroredAt,   type: 'node:update', payload: { uid: node.uid, status: NODE_STATUS.ERRORED } });
+            if (node.cancelledAt != null) events.push({ t: node.cancelledAt, type: 'node:update', payload: { uid: node.uid, status: NODE_STATUS.CANCELLED } });
+        }
+
+        for (const edge of edges) {
+            // Edge appears after both its endpoints exist
+            const srcT = nodeMap.get(edge.srcUid)?.createdAt    ?? 0;
+            const tgtT = nodeMap.get(edge.targetUid)?.createdAt ?? 0;
+            const t    = edge.createdAt ?? Math.max(srcT, tgtT);
+            events.push({ t, type: 'edge:appear', payload: { edge } });
+        }
+
+        // Sort by timestamp; same-t events keep insertion order (nodes before edges)
+        return events.sort((a, b) => a.t - b.t);
+    }
+}
