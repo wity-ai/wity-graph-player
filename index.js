@@ -17,12 +17,27 @@
  *   edge.createdAt   — when the edge appears; defaults to
  *                      max(src.createdAt, target.createdAt)
  *
+ * Custom events:
+ *   The snapshot may include an optional `events` array for any event type beyond
+ *   nodes and edges — cursor movements, selections, agent signals, etc.
+ *   Each entry: { type, t, payload?, actorId? }
+ *   The player slots them into the timeline by `t` and emits them verbatim.
+ *   `actorId` (if present) is merged into the emitted payload for convenience.
+ *
+ *   Example — simulated actor cursors:
+ *     events: [
+ *       { type: 'cursor:moved', actorId: 'user-1', t: 400,  payload: { x: 320, y: 210 } },
+ *       { type: 'cursor:moved', actorId: 'user-1', t: 500,  payload: { x: 345, y: 225 } },
+ *     ]
+ *   Subscribe: player.on('cursor:moved', ({ actorId, x, y }) => presenceState.updateCursor(actorId, { x, y }))
+ *
  * Events emitted:
  *   'node:appear'  { node }                — node should be added to the canvas
  *   'node:update'  { uid, status }         — occurant status transition
  *   'edge:appear'  { edge }                — edge should be drawn
  *   'reset'                                — player was reset to start
  *   'complete'                             — all events have fired
+ *   [custom]       payload (+ actorId)     — any type from snapshot.events
  *
  * Playback modes:
  *   'sequential'  — ignores timestamps; fires each event after a fixed `interval` ms
@@ -35,6 +50,7 @@
  *   player.on('node:appear', ({ node }) => canvas.addNode(node));
  *   player.on('edge:appear', ({ edge }) => canvas.addEdge(edge));
  *   player.on('node:update', ({ uid, status }) => canvas.setNodeStatus(uid, status));
+ *   player.on('cursor:moved', ({ actorId, x, y }) => presenceState.updateCursor(actorId, { x, y }));
  *   player.on('complete', () => console.log('done'));
  *   player.play();
  */
@@ -60,6 +76,9 @@ export class GraphPlayer extends EventBus {
      * @param {object}   snapshot
      * @param {object[]} snapshot.nodes
      * @param {object[]} snapshot.edges
+     * @param {object[]} [snapshot.events]  Optional custom events slotted into the timeline.
+     *                                      Each entry: { type, t, payload?, actorId? }
+     *                                      `actorId` is merged into the emitted payload.
      * @param {object}   [options]
      * @param {'sequential'|'speed'|'realtime'|'maxGap'} [options.mode='sequential']
      * @param {number}   [options.speed=1]       speed multiplier (mode:'speed')
@@ -169,7 +188,16 @@ export class GraphPlayer extends EventBus {
             events.push({ t, type: 'edge:appear', payload: { edge } });
         }
 
-        // Sort by timestamp; same-t events keep insertion order (nodes before edges)
+        // Custom events — any type, slotted in by t.
+        // actorId (if present) is merged into payload so subscribers receive it directly.
+        for (const ev of (snapshot.events || [])) {
+            const payload = ev.actorId != null
+                ? { actorId: ev.actorId, ...(ev.payload ?? {}) }
+                : (ev.payload ?? {});
+            events.push({ t: ev.t ?? 0, type: ev.type, payload });
+        }
+
+        // Sort by timestamp; same-t events keep insertion order (nodes → edges → custom)
         return events.sort((a, b) => a.t - b.t);
     }
 }
