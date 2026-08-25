@@ -123,6 +123,70 @@ export class GraphPlayer extends EventBus {
     get eventCount()   { return this.#events.length; }
     get progress()     { return this.#events.length ? this.#cursor / this.#events.length : 0; }
 
+    /** Epoch ms of the first event, or 0 if empty. */
+    get startTime()    { return this.#events[0]?.t ?? 0; }
+
+    /** Epoch ms of the last event, or 0 if empty. */
+    get endTime()      { return this.#events[this.#events.length - 1]?.t ?? 0; }
+
+    /** Duration in ms from first to last event. */
+    get duration()     { return this.endTime - this.startTime; }
+
+    /** Epoch ms of the current cursor position. */
+    get currentTime()  { return this.#events[this.#cursor]?.t ?? this.endTime; }
+
+    // ─── Seek ─────────────────────────────────────────────────────────────────
+
+    /**
+     * Seek to a specific timestamp. Emits all events up to and including `t`
+     * synchronously, then parks the cursor at the next un-emitted event.
+     *
+     * Use with a GraphStore to materialise state at an arbitrary point in time:
+     *   store.clear();
+     *   player.seekTo(targetMs);
+     *
+     * @param {number} t  Target timestamp (epoch ms)
+     */
+    seekTo(t) {
+        this.pause();
+        this.#cursor = 0;
+        this.emit('reset');
+
+        while (this.#cursor < this.#events.length && this.#events[this.#cursor].t <= t) {
+            const ev = this.#events[this.#cursor];
+            this.emit(ev.type, ev.payload);
+            this.#cursor++;
+        }
+    }
+
+    // ─── Live / streaming ─────────────────────────────────────────────────────
+
+    /**
+     * Append new events into the timeline (for live/streaming data sources).
+     * Events are merged into the existing sorted timeline by `t`.
+     * If the player is currently playing, new events ahead of the cursor
+     * will be reached naturally during playback.
+     *
+     * @param {object[]} newEvents  Array of { type, t, payload?, actorId? }
+     */
+    appendEvents(newEvents) {
+        for (const ev of newEvents) {
+            const payload = ev.actorId != null
+                ? { actorId: ev.actorId, ...(ev.payload ?? {}) }
+                : (ev.payload ?? {});
+            const entry = { t: ev.t ?? 0, type: ev.type, payload };
+
+            // Binary insert to maintain sort order
+            let lo = 0, hi = this.#events.length;
+            while (lo < hi) {
+                const mid = (lo + hi) >>> 1;
+                if (this.#events[mid].t <= entry.t) lo = mid + 1;
+                else hi = mid;
+            }
+            this.#events.splice(lo, 0, entry);
+        }
+    }
+
     // ─── Private ──────────────────────────────────────────────────────────────
 
     #tick() {
