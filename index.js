@@ -39,11 +39,17 @@
  *   'complete'                             — all events have fired
  *   [custom]       payload (+ actorId)     — any type from snapshot.events
  *
- * Playback modes:
+ * Playback modes (each divided by `speed`, which may change while playing: setSpeed):
  *   'sequential'  — ignores timestamps; fires each event after a fixed `interval` ms
- *   'speed'       — real timestamp gaps divided by `speed` multiplier
- *   'realtime'    — exact real timestamp gaps
- *   'maxGap'      — real timestamp gaps, but any gap > `maxGap` ms is clamped
+ *   'speed'       — real timestamp gaps
+ *   'realtime'    — exact real timestamp gaps (speed 1)
+ *   'maxGap'      — real timestamp gaps, held between `minGap` and `maxGap` ms
+ *
+ * Order: nodes appear by createdAt; when no node has one, by the graph's structure instead — roots first, then each
+ * node's children (by `edges`), what is left after — and their status events are not scheduled (nothing to anchor them).
+ *
+ * Seeking: seekTo(t) by time, seekToProgress(p) by how far through (0..1). appeared / nodeCount say how many nodes have
+ * appeared of how many.
  *
  * Usage:
  *   const player = new GraphPlayer(snapshot, { mode: 'sequential', interval: 600, loop: true });
@@ -65,6 +71,29 @@ export const NODE_STATUS = {
     CANCELLED: 'cancelled',
 };
 
+/**
+ * Nodes with no times, in the order the graph's structure gives: roots (nothing leads to them) first, then each node's
+ * children depth-first, then any left (in a cycle). Each gets createdAt = its place, so the timeline orders by it.
+ */
+function structuralOrder(nodes, edges) {
+    const children = new Map(), led = new Set();
+    for (const e of edges) {
+        if (!children.has(e.srcUid)) children.set(e.srcUid, []);
+        children.get(e.srcUid).push(e.targetUid);
+        led.add(e.targetUid);
+    }
+    const byUid = new Map(nodes.map((n) => [n.uid, n])), seen = new Set(), out = [];
+    const visit = (uid) => {
+        if (seen.has(uid) || !byUid.has(uid)) return;
+        seen.add(uid);
+        out.push(byUid.get(uid));
+        for (const c of children.get(uid) ?? []) visit(c);
+    };
+    nodes.filter((n) => !led.has(n.uid)).forEach((n) => visit(n.uid));
+    nodes.forEach((n) => visit(n.uid));
+    return out.map(({ startedAt, completedAt, erroredAt, cancelledAt, ...n }, i) => ({ ...n, createdAt: i }));
+}
+
 export class GraphPlayer extends EventBus {
     #events    = [];   // sorted array of { t, type, payload }
     #cursor    = 0;
@@ -83,6 +112,7 @@ export class GraphPlayer extends EventBus {
      * @param {'sequential'|'speed'|'realtime'|'maxGap'} [options.mode='sequential']
      * @param {number}   [options.speed=1]       speed multiplier (mode:'speed')
      * @param {number}   [options.maxGap=3000]   max gap in ms    (mode:'maxGap')
+     * @param {number}   [options.minGap=0]      min gap in ms    (mode:'maxGap')
      * @param {number}   [options.interval=800]  fixed delay ms   (mode:'sequential')
      * @param {boolean}  [options.loop=false]
      * @param {number}   [options.loopDelay=2000]
@@ -93,6 +123,7 @@ export class GraphPlayer extends EventBus {
             mode:      'sequential',
             speed:     1,
             maxGap:    3000,
+            minGap:    0,
             interval:  800,
             loop:      false,
             loopDelay: 2000,
@@ -120,6 +151,30 @@ export class GraphPlayer extends EventBus {
     }
 
     get isPlaying()    { return this.#playing; }
+    get speed()        { return this.#options.speed; }
+    /** How many nodes have appeared, of how many. */
+    get appeared()     { let n = 0; for (let i = 0; i < this.#cursor; i++) if (this.#events[i].type === 'node:appear') n++; return n; }
+    get nodeCount()    { return this.#events.filter((e) => e.type === 'node:appear').length; }
+
+    /** A new speed, taking effect from the next event. */
+    setSpeed(speed) {
+        if (!(speed > 0)) throw new Error('[graph-player] speed > 0');
+        this.#options.speed = speed;
+    }
+
+    /** Seek to how far through (0..1): every event before that point is emitted at once, in order. */
+    seekToProgress(p) {
+        const target = Math.round(Math.min(1, Math.max(0, p)) * this.#events.length);
+        const playing = this.#playing;
+        this.pause();
+        this.#cursor = 0;
+        this.emit('reset');
+        while (this.#cursor < target) {
+            const ev = this.#events[this.#cursor++];
+            this.emit(ev.type, ev.payload);
+        }
+        if (playing) this.play();
+    }
     get eventCount()   { return this.#events.length; }
     get progress()     { return this.#events.length ? this.#cursor / this.#events.length : 0; }
 
@@ -216,20 +271,21 @@ export class GraphPlayer extends EventBus {
     }
 
     #computeDelay(currentT, nextT) {
-        const { mode, speed, maxGap, interval } = this.#options;
-        if (mode === 'sequential') return interval;
+        const { mode, speed, maxGap, minGap, interval } = this.#options;
+        if (mode === 'sequential') return interval / speed;
 
         const rawGap = Math.max(0, nextT - currentT);
         if (mode === 'realtime') return rawGap;
         if (mode === 'speed')    return rawGap / speed;
-        if (mode === 'maxGap')   return Math.min(rawGap, maxGap);
+        if (mode === 'maxGap')   return Math.min(maxGap, Math.max(minGap, rawGap / speed));
 
-        return interval;
+        return interval / speed;
     }
 
     #buildTimeline(snapshot) {
-        const nodes    = snapshot.nodes || [];
         const edges    = snapshot.edges || [];
+        const nodes    = (snapshot.nodes || []).some((n) => n.createdAt != null)
+            ? snapshot.nodes : structuralOrder(snapshot.nodes || [], edges);
         const nodeMap  = new Map(nodes.map(n => [n.uid, n]));
         const events   = [];
 
